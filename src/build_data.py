@@ -194,6 +194,43 @@ _RELATION_LABELS: dict[str, dict[str, str]] = {
 }
 
 
+def _convert_examples(examples: list, lang: str) -> list[dict]:
+    """examples[] источника → [{av, ru, note?}] для фронтенда.
+
+    Помимо labels/comment в note кладётся указание источника (author, source
+    — у фразеологических словарей это цитата из художественной литературы).
+    Переводы строк в av (стихи у Гамзатова) заменяются на « / » — фронтенд
+    рендерит строку как есть.
+    """
+    out: list[dict] = []
+    for ex in examples:
+        if not isinstance(ex, dict):
+            continue
+        av = " / ".join(
+            part.strip() for part in (ex.get("av") or "").splitlines() if part.strip()
+        )
+        ru = (ex.get(lang) or ex.get("ru") or "").strip()
+        note_parts: list[str] = []
+        for lab in ex.get("labels") or []:
+            if lab and str(lab).strip() and str(lab).strip() not in note_parts:
+                note_parts.append(str(lab).strip())
+        ex_comm = (ex.get("comment") or "").strip()
+        if ex_comm and ex_comm not in note_parts:
+            note_parts.append(ex_comm)
+        author = (ex.get("author") or "").strip()
+        source = (ex.get("source") or "").strip()
+        if author and source:
+            note_parts.append(f"{author}, «{source}»")
+        elif author or source:
+            note_parts.append(author or f"«{source}»")
+        if av or ru or note_parts:
+            item: dict = {"av": av, "ru": ru}
+            if note_parts:
+                item["note"] = "; ".join(note_parts)
+            out.append(item)
+    return out
+
+
 def _sense_to_result(
     sense: dict,
     entry_labels: list[str],
@@ -218,22 +255,7 @@ def _sense_to_result(
     # precomment — помета перед переводом (курсив, мельче)
     precomment = (sense.get("precomment") or "").strip() or None
 
-    examples_out: list[dict] = []
-    for ex in sense.get("examples") or []:
-        av = (ex.get("av") or "").strip()
-        ru = (ex.get(lang) or ex.get("ru") or "").strip()
-        note_parts: list[str] = []
-        for lab in ex.get("labels") or []:
-            if lab and str(lab).strip() and str(lab).strip() not in note_parts:
-                note_parts.append(str(lab).strip())
-        ex_comm = (ex.get("comment") or "").strip()
-        if ex_comm and ex_comm not in note_parts:
-            note_parts.append(ex_comm)
-        if av or ru or note_parts:
-            item: dict = {"av": av, "ru": ru}
-            if note_parts:
-                item["note"] = "; ".join(note_parts)
-            examples_out.append(item)
+    examples_out = _convert_examples(sense.get("examples") or [], lang)
 
     # Relations: masdarfrom, genitivefrom, pluralfor, forceto, etc.
     relations_out: list[dict] = []
@@ -265,7 +287,8 @@ def _sense_to_result(
 
 def convert_entry(raw: dict, lang: str = "ru") -> dict:
     """Одна строка dictionary.jsonl → формат фронтенда (как в legacy av-ru JSONL)."""
-    word = (raw.get("word") or "").strip()
+    # ru-av-fraz хранит заголовок в "phrase", а не в "word".
+    word = (raw.get("word") or raw.get("phrase") or "").strip()
     forms = [str(f).strip() for f in (raw.get("forms") or []) if f and str(f).strip()]
     gender_forms = [
         str(f).strip() for f in (raw.get("gender_forms") or []) if f and str(f).strip()
@@ -298,6 +321,13 @@ def convert_entry(raw: dict, lang: str = "ru") -> dict:
                 "lookup": [],
             }
         )
+
+    # Фразеологические словари (avar-fraz, gamzatov, magna, ru-av-fraz) держат
+    # examples на уровне статьи, а не внутри senses[] — показываем под первым
+    # значением (после собственных примеров этого значения).
+    entry_examples = _convert_examples(raw.get("examples") or [], lang)
+    if entry_examples:
+        results[0]["examples"] = list(results[0].get("examples") or []) + entry_examples
 
     see = _filter_lookup_against_relations(
         _see_also_refs(raw.get("see_also")), results
@@ -689,12 +719,30 @@ def write_manifest(
     print(f"Manifest: {manifest_file}")
 
 
+# Словари, чьё имя не укладывается в схему «xx-yy[.версия]»: (язык перевода,
+# слева ли авар). Для av→av и «av → ru / av» переводной язык не важен —
+# берём ru, как у всех примеров с полем "ru".
+_DIRECTION_OVERRIDES: dict[str, tuple[str, bool]] = {
+    "avar-fraz": ("ru", True),    # av → av (толкование на аварском)
+    "gamzatov": ("ru", True),     # av → ru
+    "magna": ("ru", True),        # av → av
+    "paremii": ("ru", True),      # av → ru / av
+    "ru-av-fraz": ("ru", False),  # ru → av
+}
+
+# Отдельные источники, а не пара av-xx/xx-av профиля: в TMA их нет
+# (версионные словари с «.» в имени — тоже, см. main()).
+_STANDALONE_DICTS = frozenset(_DIRECTION_OVERRIDES)
+
+
 def _direction_parts(direction: str) -> tuple[str, bool]:
     """('ru', True) для av-ru; ('en', False) для en-av.
 
     Версионный суффикс (av-ru.1936 → av-ru) отбрасывается — это отдельный
     исходник того же направления, а не новый язык.
     """
+    if direction in _DIRECTION_OVERRIDES:
+        return _DIRECTION_OVERRIDES[direction]
     left, right = direction.split("-", 1)
     left = left.split(".", 1)[0]
     right = right.split(".", 1)[0]
@@ -722,7 +770,7 @@ def build_phrases(dictionary_path: Path, direction: str, output_dir: Path) -> No
                 raw = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            word = (raw.get("word") or "").strip()
+            word = (raw.get("word") or raw.get("phrase") or "").strip()
             if not word:
                 continue
             senses = raw.get("senses") or raw.get("translations") or []
@@ -730,6 +778,23 @@ def build_phrases(dictionary_path: Path, direction: str, output_dir: Path) -> No
                 # av-ru.1967: плоская схема, весь разбор статьи — в "text"
                 senses = [{"text": raw["text"], "comment": raw.get("comment")}]
             word_has_phrase = False
+
+            def add_example(ex: dict) -> bool:
+                av = (ex.get("av") or "").strip()
+                xx = (ex.get(target) or ex.get("ru") or "").strip()
+                if not av and not xx:
+                    return False
+                note_parts: list[str] = []
+                for lab in ex.get("labels") or []:
+                    s = str(lab).strip()
+                    if s and s not in note_parts:
+                        note_parts.append(s)
+                ex_comment = (ex.get("comment") or "").strip()
+                if ex_comment and ex_comment not in note_parts:
+                    note_parts.append(ex_comment)
+                phrases.append([word, av, xx, "; ".join(note_parts)])
+                return True
+
             for sense in senses:
                 if not isinstance(sense, dict):
                     continue
@@ -750,20 +815,11 @@ def build_phrases(dictionary_path: Path, direction: str, output_dir: Path) -> No
                     else:
                         phrases.append([word, text, word, comment])
                 for ex in sense.get("examples") or []:
-                    av = (ex.get("av") or "").strip()
-                    xx = (ex.get(target) or ex.get("ru") or "").strip()
-                    if not av and not xx:
-                        continue
+                    if add_example(ex):
+                        word_has_phrase = True
+            for ex in raw.get("examples") or []:
+                if add_example(ex):
                     word_has_phrase = True
-                    note_parts: list[str] = []
-                    for lab in ex.get("labels") or []:
-                        s = str(lab).strip()
-                        if s and s not in note_parts:
-                            note_parts.append(s)
-                    ex_comment = (ex.get("comment") or "").strip()
-                    if ex_comment and ex_comment not in note_parts:
-                        note_parts.append(ex_comment)
-                    phrases.append([word, av, xx, "; ".join(note_parts)])
             if not word_has_phrase:
                 # Статьи без sense.text и examples («см.», масдары, формы от
                 # других слов) иначе выпадали из индекса — само слово было
@@ -874,7 +930,7 @@ def main() -> None:
     docs_root = Path(os.environ.get("DOCS_ROOT", DEFAULT_DOCS)).resolve()
     dict_name = os.environ.get("DICT_NAME", "av-ru")
     lang, _ = _direction_parts(dict_name)
-    is_versioned = "." in dict_name
+    is_versioned = "." in dict_name or dict_name in _STANDALONE_DICTS
     converter = _converter_for(dict_name)
 
     targets = [docs_root / "data" / dict_name]

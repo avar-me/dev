@@ -701,6 +701,10 @@ function renderWordCard(wordData) {
                                    `<span class="example-ru">${formatGlossWithNote(ru, note)}</span>` +
                                    `</div>`;
                         }
+                        // Пример только на аварском (фразеологические словари)
+                        if (typeof ex === 'object' && ex !== null && ex.av) {
+                            return `<div class="example-item"><span class="example-av">${escapeHtml(ex.av)}</span></div>`;
+                        }
                         // Fallback for old format or if only one part exists
                         return `<div class="example-item">${escapeHtml(ex.orig || ex)}</div>`;
                     })
